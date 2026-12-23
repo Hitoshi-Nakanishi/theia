@@ -4,6 +4,8 @@ from datetime import date, datetime, time
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 from PySide6.QtGui import QBrush, QColor, QFont
 
+from theia.sheet_style import SheetLayout
+
 
 _NUM_COLOR_NEG = QColor("#cf222e")
 _ALIGN_RIGHT = int(Qt.AlignRight | Qt.AlignVCenter)
@@ -118,8 +120,10 @@ class SheetModel(QAbstractTableModel):
         cell_formats: dict[tuple[int, int], str] | None = None,
         hidden_rows: set[int] | None = None,
         hidden_cols: set[int] | None = None,
+        layout: SheetLayout | None = None,
     ):
         super().__init__()
+        self.layout = layout or SheetLayout()
         self._rows = rows
         self._row_count = len(rows)
         self._col_count = max((len(r) for r in rows), default=0)

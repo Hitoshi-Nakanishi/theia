@@ -32,7 +32,7 @@ THEME_ORDER = ("theia", "midnight", "aurora", "ember")
 
 THEMES: dict[str, Theme] = {
     "theia": {
-        "label": "Theia",
+        "label": "Graphite",
         "light": {
             "bg": "#f3f6fb",
             "surface": "#ffffff",
@@ -49,19 +49,19 @@ THEMES: dict[str, Theme] = {
             "disabled_fg": "#b4c0cf",
         },
         "dark": {
-            "bg": "#080b10",
-            "surface": "#0f141b",
-            "surface_2": "#141a23",
-            "border": "#1f2733",
-            "border_soft": "#171e28",
-            "text": "#e6ebf2",
-            "ink_soft": "#b3bdcc",
-            "muted": "#7c8798",
-            "accent": "#6f96ff",
-            "accent_soft": "#1c263b",
-            "accent_line": "#3a4e82",
-            "hover": "#172031",
-            "disabled_fg": "#3a4556",
+            "bg": "#121315",
+            "surface": "#121315",
+            "surface_2": "#1d1f22",
+            "border": "#27292c",
+            "border_soft": "#222427",
+            "text": "#ebecee",
+            "ink_soft": "#abaeb5",
+            "muted": "#92969e",
+            "accent": "#93aef2",
+            "accent_soft": "#252c39",
+            "accent_line": "#4b5876",
+            "hover": "#1e2023",
+            "disabled_fg": "#555961",
         },
     },
     "midnight": {
@@ -299,7 +299,7 @@ QTabBar#sheet-tabs::tab {{
     padding: 3px 9px;
 }}
 QTabBar#sheet-tabs::tab:hover {{ background: {p["hover"]}; color: {p["text"]}; }}
-QTabBar#sheet-tabs::tab:selected {{ background: {p["text"]}; color: {p["surface"]}; }}
+QTabBar#sheet-tabs::tab:selected {{ background: {p["accent_soft"]}; color: {p["accent"]}; }}
 QTabBar QToolButton {{
     background: {p["surface"]};
     border: 1px solid {p["border"]};

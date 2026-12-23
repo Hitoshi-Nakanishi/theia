@@ -3,7 +3,7 @@
 import re
 
 from PySide6.QtCore import QEvent, QItemSelection, QItemSelectionModel, QRect, QSignalBlocker, Qt
-from PySide6.QtGui import QColor, QFont
+from PySide6.QtGui import QColor, QFont, QFontMetrics
 from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
@@ -14,6 +14,8 @@ from PySide6.QtWidgets import (
     QTableView,
     QWidget,
 )
+
+from theia.sheet_style import CellStyle, ChangeLabels
 
 _RANGE_RE = re.compile(r"^([A-Z]+)(\d+):([A-Z]+)(\d+)$")
 
@@ -26,22 +28,50 @@ _HIDDEN_FG_COLOR = QColor("#6e7681")  # matches model._HIDDEN_FG brush color
 # Populated on first delegate paint call to avoid importing model at module
 # load time (model.py creates Qt objects at import, needs QApp).
 _CELL_HIDDEN_BG = None
-_CELL_NUM_COLOR_NEG = None
 _CELL_ALIGN_RIGHT = None
 _CELL_ALIGN_LEFT = None
 
 
 def _init_cell_style_consts():
-    global _CELL_HIDDEN_BG, _CELL_NUM_COLOR_NEG, _CELL_ALIGN_RIGHT, _CELL_ALIGN_LEFT
+    global _CELL_HIDDEN_BG, _CELL_ALIGN_RIGHT, _CELL_ALIGN_LEFT
     if _CELL_HIDDEN_BG is not None:
         return
     # These shared Qt objects require an initialized QApplication.
-    from theia.model import _ALIGN_LEFT, _ALIGN_RIGHT, _HIDDEN_BG, _NUM_COLOR_NEG  # noqa: PLC0415
+    from theia.model import _ALIGN_LEFT, _ALIGN_RIGHT, _HIDDEN_BG  # noqa: PLC0415
 
     _CELL_HIDDEN_BG = _HIDDEN_BG
-    _CELL_NUM_COLOR_NEG = _NUM_COLOR_NEG
     _CELL_ALIGN_RIGHT = _ALIGN_RIGHT
     _CELL_ALIGN_LEFT = _ALIGN_LEFT
+
+
+def _sheet_font(base, style):
+    font = QFont(base)
+    font.setBold(style.bold)
+    font.setItalic(style.italic)
+    font.setPixelSize(max(6, round(base.pixelSize() * min(style.size, 48) / 10)))
+    return font
+
+
+def _blend(a, b, weight):
+    return QColor.fromRgbF(*(x * (1 - weight) + y * weight for x, y in zip(a.getRgbF()[:3], b.getRgbF()[:3])))
+
+
+def _cell_colors(palette, style, sign):
+    base, text = palette.base().color(), palette.text().color()
+    bg = QColor(style.fill) if style.fill else base
+    fg = QColor(style.ink) if style.ink else text
+    if base.lightness() < 128:
+        if style.fill:
+            bg = _blend(base, bg, 0.18 if bg.lightness() > 128 else 0.7)
+        if style.ink and fg.lightness() < 150:
+            fg = _blend(fg, text, 0.82)
+    light = bg.lightness() > 145
+    if sign:
+        positive, negative = ("#08724e", "#b5312b") if light else ("#62c89c", "#f0867e")
+        fg = QColor(positive if sign > 0 else negative)
+    elif abs(fg.lightness() - bg.lightness()) < 105:
+        fg = QColor("#132238" if light else "#ebecee")
+    return bg, fg
 
 
 class _FastCellDelegate(QStyledItemDelegate):
@@ -50,7 +80,7 @@ class _FastCellDelegate(QStyledItemDelegate):
     Bypasses Qt's 5-role-per-cell query protocol entirely for ArrowSheetModel:
     background, foreground, font, alignment, and text are all resolved in one
     Python call through the model's fast helpers.
-    Falls back to QStyledItemDelegate for SheetModel or any other model type.
+    Paint native workbook styles as well, leaving plain text overflow to Qt.
     """
 
     _SEL = QStyle.StateFlag.State_Selected
@@ -64,6 +94,8 @@ class _FastCellDelegate(QStyledItemDelegate):
             _init_cell_style_consts()
             _FastCellDelegate._ready = True
         model = index.model()
+        if hasattr(model, "layout") and self._paint_sheet(painter, option, index):
+            return
         if not hasattr(model, "_display_at"):
             if self._paint_overflow_source(painter, option, index):
                 return
@@ -109,16 +141,74 @@ class _FastCellDelegate(QStyledItemDelegate):
         elif is_hidden:
             painter.setPen(_HIDDEN_FG_COLOR)
         elif c in model._numeric_cols:
-            if model._is_negative(r, c):
-                painter.setPen(_CELL_NUM_COLOR_NEG)
-            else:
-                painter.setPen(option.palette.text().color())
+            sign = -1 if model._is_negative(r, c) else 0
+            if self.parent().highlight_changes and self.parent().labels.matches(r, c):
+                try:
+                    if float(text.replace(",", "").removesuffix("%")) > 0 and not sign:
+                        sign = 1
+                except ValueError:
+                    pass
+            painter.setPen(_cell_colors(option.palette, CellStyle(), sign)[1])
         else:
             painter.setPen(option.palette.text().color())
 
         # ---- Text ----
         align = _CELL_ALIGN_RIGHT if c in model._numeric_cols else _CELL_ALIGN_LEFT
         painter.drawText(rect.adjusted(3, 1, -3, -1), align, text)
+
+    def _paint_sheet(self, painter, option, index):
+        model = index.model()
+        table = self.parent()
+        r, c = index.row(), index.column()
+        # A title may straddle the frozen column. Clip the same text in each pane.
+        span = table.split_titles.get((r, c))
+        rect = QRect(option.rect)
+        if span:
+            first, last = span
+            if c != first:
+                rect.setLeft(-sum(table.columnWidth(i) for i in range(first, c)))
+            rect.setWidth(sum(table.columnWidth(i) for i in range(first, last)))
+            c = first
+            index = model.index(r, c)
+        value = model.raw_value(r, c)
+        number = type(value) in (float, int)
+        style = model.layout.cells.get((r, c))
+        if not (style or number or span) or r + 1 in model._hidden_rows or c + 1 in model._hidden_cols:
+            return False
+        style = style or CellStyle()
+        sign = -1 if number and value < 0 else 0
+        if number and value > 0 and table.highlight_changes and table.labels.matches(r, c):
+            sign = 1
+        bg, fg = _cell_colors(option.palette, style, sign)
+        painter.save()
+        painter.setClipRect(option.rect)
+        painter.fillRect(option.rect, bg)
+        if not model.layout.grid and not style.fill and r >= table.freezeRows():
+            painter.setPen(_blend(bg, fg, 0.09))
+            painter.drawLine(rect.bottomLeft(), rect.bottomRight())
+        if option.state & self._SEL:
+            painter.fillRect(option.rect, _blend(bg, option.palette.highlight().color(), 0.5))
+            painter.setPen(QColor("#93aef2" if bg.lightness() < 128 else "#3157d5"))
+            painter.drawRect(option.rect.adjusted(0, 0, -1, -1))
+        painter.setPen(_blend(bg, fg, 0.45))
+        for side in style.borders:
+            if side == "bottom":
+                painter.drawLine(rect.bottomLeft(), rect.bottomRight())
+            elif side == "top":
+                painter.drawLine(rect.topLeft(), rect.topRight())
+            elif side == "left":
+                painter.drawLine(rect.topLeft(), rect.bottomLeft())
+            elif side == "right":
+                painter.drawLine(rect.topRight(), rect.bottomRight())
+        painter.setPen(fg)
+        painter.setFont(_sheet_font(option.font, style))
+        align = {"left": _CELL_ALIGN_LEFT, "right": _CELL_ALIGN_RIGHT,
+                 "center": int(Qt.AlignCenter)}.get(style.align, model.data(index, Qt.TextAlignmentRole))
+        if style.wrap and not number:
+            align |= int(Qt.TextWrapAnywhere)
+        painter.drawText(rect.adjusted(5, 1, -5, -1), align, model.data(index, Qt.DisplayRole) or "")
+        painter.restore()
+        return True
 
     def _paint_overflow_source(self, painter, option, index) -> bool:
         model = index.model()
@@ -284,6 +374,8 @@ class FrozenPaneTable(QWidget):
         self._freeze_cols = 0
         self._model = None
         self._zoom = 100
+        self.highlight_changes = True
+        self.split_titles = {}
         # Source of truth for column widths — querying a view's columnWidth()
         # returns 0 for hidden columns, which breaks frozen-pane sizing.
         self._col_widths: list[float] = []
@@ -321,6 +413,8 @@ class FrozenPaneTable(QWidget):
             v.setEditTriggers(QTableView.NoEditTriggers)
             v.setAlternatingRowColors(True)
             v.setShowGrid(True)
+            v.setVerticalScrollMode(QTableView.ScrollPerPixel)
+            v.setHorizontalScrollMode(QTableView.ScrollPerPixel)
             v.setSelectionMode(QTableView.ExtendedSelection)
             v.setSelectionBehavior(QTableView.SelectItems)
             v.setCornerButtonEnabled(False)
@@ -397,7 +491,9 @@ class FrozenPaneTable(QWidget):
         layout.addWidget(self.tl, 0, 0)
         layout.addWidget(self.tr, 0, 1)
         layout.addWidget(self.bl, 1, 0)
-        layout.addWidget(self.br, 1, 1)
+        # Reserve the scrollbar gutters beside the frozen panes. Their viewport
+        # sizes must match BR even at the very last scroll position.
+        layout.addWidget(self.br, 1, 1, 2, 2)
         layout.setRowStretch(0, 0)
         layout.setRowStretch(1, 1)
         layout.setColumnStretch(0, 0)
@@ -407,6 +503,9 @@ class FrozenPaneTable(QWidget):
         return (self.tl, self.tr, self.bl, self.br)
 
     def eventFilter(self, watched, event):
+        if event.type() == QEvent.Resize and watched is self.br.viewport() and self.layout():
+            self.layout().setRowMinimumHeight(2, self.br.height() - watched.height())
+            self.layout().setColumnMinimumWidth(2, self.br.width() - watched.width())
         if event.type() == QEvent.MouseButtonPress:
             self._selection_anchor = None
             self._navigation_current = None
@@ -507,8 +606,15 @@ class FrozenPaneTable(QWidget):
 
     # ---- model & freeze API ----
 
+    def setHighlightChanges(self, enabled):
+        self.highlight_changes = enabled
+        for view in self._views():
+            view.viewport().update()
+
     def setModel(self, model):
         self._model = model
+        self.labels = ChangeLabels(model) if model is not None else None
+        self.split_titles.clear()
         self._col_widths = []
         self._merged_cells = []
         self._merged_ranges = []
@@ -522,6 +628,7 @@ class FrozenPaneTable(QWidget):
         for v in self._views():
             v.clearSpans()
             v.setModel(model)
+            v.setShowGrid(not hasattr(model, "layout") or model.layout.grid)
         if model is not None:
             # Share a single selection model so a click in any view updates
             # selection (and current cell) globally.
@@ -564,6 +671,7 @@ class FrozenPaneTable(QWidget):
         self._freeze_cols = max(0, cols)
         self._apply_freeze()
         self._apply_merges()
+        self._size_rows()
 
     def setMergedCells(self, ranges: list[str]):
         self._merged_cells = list(ranges)
@@ -615,6 +723,34 @@ class FrozenPaneTable(QWidget):
         finally:
             for h in all_h:
                 h.blockSignals(False)
+        self._size_rows()
+
+    def _size_rows(self):
+        layout = getattr(self._model, "layout", None)
+        if layout:
+            scale = self._zoom / 100
+            heights = {r: max(1,round(h * scale)) for r,h in layout.heights.items() if r < self._model.rowCount()}
+            base = self.br.font()
+            metrics = {}
+            spans = {(r,c): width for r,c,_,width in self._merged_ranges}
+            for (r, c), style in layout.cells.items():
+                if not style.wrap or c >= len(self._col_widths):
+                    continue
+                text = self._model.raw_value(r, c)
+                if not text or not isinstance(text, str):
+                    continue
+                if style not in metrics:
+                    metrics[style] = QFontMetrics(_sheet_font(base, style))
+                fm = metrics[style]
+                width = max(1, sum(self.columnWidth(i) for i in range(c,min(c+spans.get((r,c),1),len(self._col_widths)))) - 11)
+                if "\n" in text or fm.horizontalAdvance(text) > width:
+                    h = fm.boundingRect(QRect(0,0,width,100000), int(Qt.TextWrapAnywhere), text).height()
+                    heights[r] = max(heights.get(r, 0), h + 8)
+            for view in self._views():
+                with QSignalBlocker(view.verticalHeader()):
+                    for row, height in heights.items():
+                        if not view.isRowHidden(row):
+                            view.setRowHeight(row, height)
         self._size_frozen_panes()
 
     def columnWidth(self, col: int) -> int:
@@ -804,6 +940,7 @@ class FrozenPaneTable(QWidget):
             v.clearSpans()
         fr = self._freeze_rows
         fc = self._freeze_cols
+        self.split_titles.clear()
         for rng in self._merged_cells:
             parsed = _parse_excel_range(rng)
             if parsed is None:
@@ -812,6 +949,11 @@ class FrozenPaneTable(QWidget):
             view = self._view_for_range(row, col, rs, cs, fr, fc)
             if view is not None:
                 view.setSpan(row, col, rs, cs)
+            elif row + rs <= fr and col < fc < col + cs and hasattr(self._model, "layout"):
+                for pane, start, end in ((self.tl, col, fc), (self.tr, fc, col + cs)):
+                    if rs > 1 or end - start > 1:
+                        pane.setSpan(row, start, rs, end - start)
+                    self.split_titles[row, start] = (col, col + cs)
 
     def _view_for_range(self, row, col, rs, cs, fr, fc):
         """Pick the sub-view that fully contains the merge range; return None
@@ -841,14 +983,17 @@ class FrozenPaneTable(QWidget):
             return
         fr = min(self._freeze_rows, self._model.rowCount())
         fc = min(self._freeze_cols, self._model.columnCount())
-        row_h = self.br.verticalHeader().defaultSectionSize()
+        # The two visible row headers must reserve exactly the same width, even when
+        # only the lower pane has three-digit row numbers.
+        vh_w = max(self.bl.verticalHeader().sizeHint().width(), self.tl.verticalHeader().sizeHint().width())
+        for view in self._views():
+            view.verticalHeader().setFixedWidth(vh_w)
         if fr > 0:
-            header_h = self.tr.horizontalHeader().height() if self.tr.horizontalHeader().isVisible() else 0
-            total_h = fr * row_h + header_h
+            header_h = self.tr.horizontalHeader().sizeHint().height()
+            total_h = sum(self.tr.rowHeight(r) for r in range(fr)) + header_h
             self.tl.setFixedHeight(total_h)
             self.tr.setFixedHeight(total_h)
         if fc > 0:
             frozen_w = sum(self.columnWidth(c) for c in range(fc))
-            vh_w = self.bl.verticalHeader().width() if self.bl.verticalHeader().isVisible() else 0
             self.tl.setFixedWidth(frozen_w + vh_w)
             self.bl.setFixedWidth(frozen_w + vh_w)

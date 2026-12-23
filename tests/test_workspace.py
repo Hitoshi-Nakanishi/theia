@@ -11,11 +11,13 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from openpyxl import Workbook as ExcelWorkbook
+from openpyxl.styles import Alignment, Font, PatternFill
 from PySide6.QtCore import QCoreApplication, QEvent, QItemSelectionModel, QSettings, Qt
 from PySide6.QtGui import QAction, QFontMetricsF
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 from theia.app import MainWindow
+from theia.table import _cell_colors
 from theia.workbook import Workbook
 
 APP = QApplication.instance() or QApplication([])
@@ -49,6 +51,69 @@ class WorkspaceTests(unittest.TestCase):
         workbook.save(path)
         workbook.close()
         return path
+
+    def test_sheet_design_survives_freezing_zoom_and_sheet_changes(self):
+        path = self.root / "Design.xlsx"
+        book = ExcelWorkbook()
+        sheet = book.active
+        sheet.freeze_panes = "B4"
+        sheet.sheet_view.showGridLines = False
+        sheet.merge_cells("A1:C1")
+        sheet["A1"] = "Model overview"
+        sheet["A1"].font = Font(bold=True, size=16)
+        sheet["A3"], sheet["B3"], sheet["C3"] = "Label", "Amount", "前年比"
+        sheet["C3"].fill = PatternFill("solid", fgColor="17365D")
+        sheet["C3"].font = Font(color="FFFFFF", bold=True)
+        sheet.row_dimensions[3].height = 30
+        sheet.column_dimensions["B"].width = 52
+        sheet.append(["Price", 10, 2])
+        sheet.append(["Growth", -1, 0])
+        sheet.append(["Notes", "Long text " * 45])
+        sheet["B6"].alignment = Alignment(wrap_text=True)
+        book.create_sheet("Plain")["A1"] = "Plain"
+        book.save(path)
+        before = path.read_bytes()
+        self.window.open_path(path)
+        APP.processEvents()
+        table = self.window.table
+        model = table.model()
+        self.assertEqual((table.freezeRows(), table.freezeCols()), (3, 1))
+        self.assertEqual(table.split_titles[0, 1], (0, 3))
+        self.assertEqual(table.tr.columnSpan(0, 1), 2)
+        self.assertEqual(table.tl.verticalHeader().width(), table.bl.verticalHeader().width())
+        self.assertFalse(table.br.showGrid())
+        self.assertGreaterEqual(table.columnWidth(1), 350)
+        self.assertEqual(table.tr.rowHeight(2), 40)
+        self.assertGreater(table.br.rowHeight(5), 60)
+        self.assertEqual(table.br.rowHeight(5), table.bl.rowHeight(5))
+        self.assertEqual(model.layout.cells[0, 0].size, 16)
+        style = model.layout.cells[2, 2]
+        self.assertEqual(style.fill, "#17365d")
+        self.assertTrue(style.bold)
+        self.assertTrue(table.labels.matches(3, 2))
+        self.assertTrue(table.labels.matches(4, 1))
+        self.assertFalse(table.labels.matches(3, 1))
+        self.assertTrue(self.window._dark_mode)
+        palette = table.br.palette()
+        self.assertEqual(palette.base().color().name(), "#121315")
+        self.assertEqual(_cell_colors(palette, style, 1)[1].name(), "#62c89c")
+        self.assertEqual(_cell_colors(palette, style, -1)[1].name(), "#f0867e")
+        self.assertEqual(_cell_colors(palette, style, 0)[1].name(), "#ffffff")
+        toggle = next(a for a in self.window.findChildren(QAction) if a.text() == "Highlight changes")
+        toggle.trigger()
+        self.assertFalse(table.highlight_changes)
+        self.window._set_zoom(150)
+        self.assertEqual(table.tr.rowHeight(2), 60)
+        self.window.sheet_tabs.setCurrentIndex(1)
+        self.assertTrue(table.br.showGrid())
+        self.assertFalse(table.split_titles)
+        self.window.sheet_tabs.setCurrentIndex(0)
+        self.assertIs(table.model(), model)
+        self.assertFalse(table.highlight_changes)
+        self.assertEqual(table.tr.rowHeight(2), 60)
+        self.window._set_dark_mode(False)
+        self.assertEqual(_cell_colors(table.br.palette(), style, 0)[0].name(), "#17365d")
+        self.assertEqual(path.read_bytes(), before)
 
     def test_tabs_cell_navigation_and_merged_title_without_sidecars(self):
         self.assertEqual(self.window._sheet_stack.currentIndex(), 0)

@@ -11,6 +11,8 @@ from openpyxl.styles.numbers import BUILTIN_FORMATS
 from openpyxl.utils.cell import coordinate_to_tuple
 from python_calamine import CalamineWorkbook
 
+from theia.sheet_style import SheetLayout, read_styles
+
 # A workbook source is either a real file path, or an entry inside a zip
 # expressed as (zip_path, inner_name).
 Source = Union[Path, tuple[Path, str]]
@@ -22,6 +24,7 @@ class Sheet:
     rows: list[list] = field(default_factory=list)
     loaded: bool = False
     merged_cells: list = field(default_factory=list)
+    layout: SheetLayout = field(default_factory=SheetLayout)
     cell_formats: dict[tuple[int, int], str] | None = None
 
 
@@ -37,6 +40,7 @@ class Workbook:
         self._xlsx = None
         self._xlsx_source = None
         self._number_formats = None
+        self._styles = []
         self._sheet_paths = {}
         if isinstance(source, tuple):
             zip_path, inner = source
@@ -77,6 +81,7 @@ class Workbook:
             self.sheets[old].rows = []
             self.sheets[old].loaded = False
             self.sheets[old].cell_formats = None
+            self.sheets[old].layout = SheetLayout()
         return sheet
 
     def cell_formats(self, name: str) -> dict[tuple[int, int], str]:
@@ -91,6 +96,7 @@ class Workbook:
             formats = dict(BUILTIN_FORMATS)
             if "xl/styles.xml" in self._xlsx.namelist():
                 styles = ET.fromstring(self._xlsx.read("xl/styles.xml"))
+                self._styles = read_styles(styles, self._xlsx)
                 for fmt in styles.findall("{*}numFmts/{*}numFmt"):
                     formats[int(fmt.attrib["numFmtId"])] = fmt.attrib["formatCode"]
                 self._number_formats = [
@@ -108,15 +114,31 @@ class Workbook:
                     target.lstrip("/") if target.startswith("/") else posixpath.normpath(posixpath.join("xl", target))
                 )
         result = {}
+        layout = SheetLayout()
         with self._xlsx.open(self._sheet_paths[name]) as stream:
             for _, element in ET.iterparse(stream, events=("end",)):
-                if element.tag.rsplit("}", 1)[-1] == "c":
+                tag = element.tag.rsplit("}", 1)[-1]
+                if tag == "c":
                     style = int(element.get("s", "0"))
-                    if style < len(self._number_formats):
+                    if 0 <= style < len(self._number_formats) and (style or self._number_formats[style] != "General"):
+                        row, col = coordinate_to_tuple(element.attrib["r"])
                         fmt = self._number_formats[style]
                         if fmt != "General":
-                            result[coordinate_to_tuple(element.attrib["r"])] = fmt
+                            result[row, col] = fmt
+                        if style:
+                            layout.cells[row - 1, col - 1] = self._styles[style]
+                elif tag == "col" and "width" in element.attrib:
+                    width = round(float(element.get("width")) * 7.5)
+                    for col in range(int(element.get("min")) - 1, min(16384, int(element.get("max")))):
+                        layout.widths[col] = width
+                elif tag == "row" and "ht" in element.attrib and "r" in element.attrib:
+                    layout.heights[int(element.get("r")) - 1] = round(float(element.get("ht")) * 4 / 3)
+                elif tag == "sheetView":
+                    layout.grid = element.get("showGridLines") not in ("0", "false")
+                elif tag == "pane" and element.get("state") in ("frozen", "frozenSplit"):
+                    layout.freeze = tuple(int(float(element.get(key, "0"))) for key in ("ySplit", "xSplit"))
                 element.clear()
+        self.sheets[name].layout = layout
         self.sheets[name].cell_formats = result
         return result
 

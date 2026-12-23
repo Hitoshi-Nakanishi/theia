@@ -56,7 +56,7 @@ from python_calamine import CalamineWorkbook
 from theia.compare import ComparisonDialog, Metric, load_preset
 from theia.model import SheetModel, _col_letter
 from theia.paths import models_root
-from theia.table import FrozenPaneTable, _parse_excel_range
+from theia.table import FrozenPaneTable, _parse_excel_range, _sheet_font
 from theia.theme import THEME_ORDER, THEMES, build_palette, build_stylesheet
 from theia.workbook import Source, Workbook, list_zip_xlsx
 
@@ -289,7 +289,7 @@ class MainWindow(QMainWindow):
         self.resize(1500, 900)
         self._settings = QSettings("Theia", "Theia")
         self._theme_key = _setting_theme(self._settings)
-        self._dark_mode = _setting_bool(self._settings, "theme/dark", False)
+        self._dark_mode = _setting_bool(self._settings, "theme/dark", True)
         self._sidebar_visible = _setting_bool(self._settings, "view/sidebar", True)
         self._zoom_percent = 100
         self._zoom_wheel_delta = 0
@@ -528,6 +528,11 @@ class MainWindow(QMainWindow):
         view_menu = menu_bar.addMenu("&View")
         view_menu.addAction(self._sidebar_action)
         view_menu.addAction(self._dark_action)
+        changes = view_menu.addAction("Highlight changes")
+        changes.setCheckable(True)
+        changes.setChecked(_setting_bool(self._settings, "view/changes", True))
+        self.table.setHighlightChanges(changes.isChecked())
+        changes.toggled.connect(self._highlight_changes)
         theme_menu = view_menu.addMenu("&Theme")
         for key in THEME_ORDER:
             theme_menu.addAction(self._theme_actions[key])
@@ -829,6 +834,10 @@ class MainWindow(QMainWindow):
         for key, action in self._theme_actions.items():
             with QSignalBlocker(action):
                 action.setChecked(key == self._theme_key)
+
+    def _highlight_changes(self, enabled: bool):
+        self._settings.setValue("view/changes", enabled)
+        self.table.setHighlightChanges(enabled)
 
     def _apply_theme(self):
         app = QApplication.instance()
@@ -1170,6 +1179,7 @@ class MainWindow(QMainWindow):
             cell_formats=cell_fmt,
             hidden_rows=hidden_rows,
             hidden_cols=hidden_cols,
+            layout=sheet.layout,
         )
 
         _lru_put(
@@ -1201,7 +1211,9 @@ class MainWindow(QMainWindow):
             self.table.setMergedCells(merged_cells)
             self.table.setGroups(group_rows_0, group_cols_0)
             self._autosize_columns(model, cache_key)
-            fr, fc = self._default_freeze
+            layout = getattr(model, "layout", None)
+            freeze = layout.freeze if layout else None
+            fr, fc = freeze or self._default_freeze
             # An automatic freeze must not split a merged title across views.
             for area in merged_cells:
                 parsed = _parse_excel_range(area)
@@ -1209,7 +1221,7 @@ class MainWindow(QMainWindow):
                     row, col, rows, cols = parsed
                     if row < fr < row + rows:
                         fr = row
-                    if col < fc < col + cols:
+                    if col < fc < col + cols and not (freeze and row + rows <= fr):
                         fc = col
             self.table.setFreeze(min(fr, model.rowCount()), min(fc, model.columnCount()))
         finally:
@@ -1235,12 +1247,15 @@ class MainWindow(QMainWindow):
         n_rows = model.rowCount()
         n_cols = model.columnCount()
         sample_n = min(60, n_rows)
-        metrics = QFontMetricsF(self.table.br.font())
+        base_font = self.table.br.font()
+        metrics = QFontMetricsF(base_font)
+        style_metrics = {}
+        layout = getattr(model, "layout", None)
         scale = self._zoom_percent / 100
         merged = self.table._merged_ranges
         widths = []
         for c in range(n_cols):
-            width = _MIN_COL_W
+            width = numeric_width = _MIN_COL_W
             for r in range(sample_n):
                 v = model.raw_value(r, c)
                 if v is not None:
@@ -1253,9 +1268,20 @@ class MainWindow(QMainWindow):
                     ):
                         continue
                     text = str(model.data(model.index(r, c), Qt.DisplayRole) or "")
-                    # The cell delegate uses three-pixel margins on each side.
-                    width = max(width, ceil(metrics.horizontalAdvance(text) / scale) + 12)
-            widths.append(min(width, _MAX_COL_W))
+                    style = layout.cells.get((r, c)) if layout else None
+                    if style and style not in style_metrics:
+                        style_metrics[style] = QFontMetricsF(_sheet_font(base_font, style))
+                    fm = style_metrics.get(style, metrics)
+                    needed = ceil(fm.horizontalAdvance(text) / scale) + 12
+                    if type(v) in (int, float):
+                        numeric_width = max(numeric_width, needed)
+                    width = max(width, needed)
+            source_width = layout.widths.get(c, 0) if layout else 0
+            if source_width:
+                width = min(960, max(source_width, numeric_width))
+            else:
+                width = min(width, _MAX_COL_W)
+            widths.append(width)
         _lru_put(self._col_width_cache, cache_key, widths, 8)
         self.table.setColumnWidths(widths)
 

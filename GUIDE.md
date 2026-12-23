@@ -70,11 +70,16 @@ values; keep private presets outside the public checkout.
 ## Display and navigation
 
 Switch sheets with the tabs above the table, inspect the selected cell in the address bar, or jump to an address directly.
-Column widths follow formatted values. Long titles can extend into adjacent empty cells; **View > Fit column widths** restores
-automatic widths after resizing.
+For .xlsx and .xlsm files, Theia reads column widths, row heights, wrapped text, merged headings, frozen panes and basic
+font, fill and border styles from the workbook. Dark mode softens bright fills and adjusts text for contrast. **View > Fit
+column widths** restores the calculated widths after resizing. Prepared Arrow sheets use their own display metadata.
+
+**View > Highlight changes** marks positive changes in green using row and column labels such as Growth, YoY and Delta.
+Negative numbers stay red, and zero and ordinary positive values keep their usual text colors. The colors show the sign of
+the number without judging the result. The setting is remembered and never changes the file.
 
 The bottom-right controls zoom the whole interface from 50% to 200%, including menus, sheet tabs and cells. Click the percentage
-to return to 100%. The chosen zoom is remembered. **View > Theme** offers Theia, Midnight, Aurora and Ember in light and dark.
+to return to 100%. The chosen zoom is remembered. **View > Theme** offers Graphite (the default), Midnight, Aurora and Ember in light and dark.
 
 | Shortcut | Action |
 | --- | --- |
